@@ -1,0 +1,321 @@
+name: TightVNC noVNC Quick Tunnel diagnostics
+
+# This workflow is intentionally manual: starting a Quick Tunnel on every push
+# would expose a desktop to the public internet without an explicit decision.
+on:
+  workflow_dispatch:
+    inputs:
+      keep_alive_minutes:
+        description: Minutes to keep the Quick Tunnel alive for browser testing (1-60).
+        required: false
+        default: '10'
+        type: string
+      enable_quick_tunnel:
+        description: Opt in to the public, short-lived Quick Tunnel and its WSS/browser stage. Default false for direct/local tests only; anyone with an enabled URL can access the service. Set true to run the public acceptance tests.
+        required: false
+        default: false
+        type: boolean
+      install_vbcable:
+        description: Opt in to the hash-pinned VB-CABLE install; community switches and reboot/audio behavior are unverified.
+        required: false
+        default: false
+        type: boolean
+      vbcable_silent_args:
+        description: Community-reported VB-CABLE switches (-i -h); not vendor-documented or tested here.
+        required: false
+        default: '-i -h'
+        type: string
+      remove_deep_space_purge:
+        description: Opt in to exact Deep Space Purge removal via WinGet, or PackageManagement only when WinGet is unavailable; unknown identities remain untouched.
+        required: false
+        default: false
+        type: boolean
+      disable_microsoft_telemetry:
+        description: Opt in to disabling only the narrowly identified telemetry services and scheduled tasks; no broad telemetry changes by default.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tightvnc-novnc-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  windows-vnc:
+    # This is the pinned Windows Server 2025 equivalent of the requested
+    # windows-latest/Server 2025 target.  Do not mix in TightVNC 4.x instructions
+    # or an unmaintained TigerVNC Windows port.
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      # Set VNC_PASSWORD (or TIGHTVNC_PASSWORD) as a repository Actions secret.
+      # No password is written to this file or to the generated noVNC URL.
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD || secrets.TIGHTVNC_PASSWORD }}
+      NO_PROXY: 127.0.0.1,localhost
+      no_proxy: 127.0.0.1,localhost
+
+    steps:
+      - name: Check out workflow helpers
+        uses: actions/checkout@v4
+
+      - name: Set up x64 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Validate secret and inputs
+        shell: pwsh
+        env:
+          KEEP_ALIVE_MINUTES: ${{ inputs.keep_alive_minutes || '10' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) {
+            throw 'Set the VNC_PASSWORD (or TIGHTVNC_PASSWORD) GitHub Actions secret before running this workflow.'
+          }
+          if ($env:VNC_PASSWORD.Length -gt 256) {
+            throw 'VNC_PASSWORD is unexpectedly long; use a classical VNC password of at most eight significant ASCII bytes.'
+          }
+          if ($env:VNC_PASSWORD -match '[^\x20-\x7E]') {
+            throw 'VNC_PASSWORD must contain printable ASCII characters only.'
+          }
+          if ($env:VNC_PASSWORD.Length -gt 8) {
+            Write-Warning 'Classical VNC uses only the first eight password bytes; the value will not be printed.'
+          }
+          $minutes = 0
+          if (-not [int]::TryParse($env:KEEP_ALIVE_MINUTES, [ref]$minutes) -or $minutes -lt 1 -or $minutes -gt 60) {
+            throw 'keep_alive_minutes must be an integer from 1 to 60.'
+          }
+          "KEEP_ALIVE_MINUTES=$minutes" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path 'C:\vnc-diagnostics' | Out-Null
+          Write-Host 'VNC_PASSWORD is present; its value will not be printed.'
+
+      - name: Capture initial runner state
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\initial'
+
+      - name: Record unverified runtime assumptions
+        shell: pwsh
+        run: |
+          $assumptions = @(
+            'No real Windows Server 2025/TightVNC run was available in the authoring sandbox; the direct RFB step is the required runtime proof.',
+            'Service-mode desktop capture and Session-0 behavior on the GitHub-hosted runner are not assumed to work; ServerInit proves authentication, not visible desktop content.',
+            'Background process survival across GitHub Actions steps and public WebSocket behavior through cloudflared are untested until this workflow runs.',
+            'VB-CABLE is opt-in: -i -h is community-reported, not vendor-documented; the pinned installer signer certificate is checked, but publisher identity, driver installation, reboot, and audio loopback remain unverified.',
+            'Deep Space Purge has no verified identity here: removal is opt-in and default-off; only an exact package-manager match is removed; otherwise no files are guessed or deleted.',
+            'Microsoft telemetry changes are opt-in and default-off; only explicitly named services/tasks are considered, never Windows Update or broad runner settings.',
+            'A Quick Tunnel without --allowed-mail is public to anyone with its URL; use only for short-lived testing.'
+          )
+          $assumptions | ForEach-Object { Write-Host "ASSUMPTION: $_" }
+          $path = 'C:\vnc-diagnostics\assumptions.txt'
+          $assumptions | Set-Content -LiteralPath $path -Encoding utf8
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "### Unverified assumptions`n" -Encoding utf8
+            $assumptions | ForEach-Object { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- $_`n" -Encoding utf8 }
+          }
+
+      - name: Prepare Python and pinned noVNC/websockify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $venv = Join-Path $env:RUNNER_TEMP 'vnc-venv'
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the Python virtual environment.' }
+          & $python -m pip install --disable-pip-version-check --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw 'Could not upgrade pip.' }
+          & $python -m pip install --disable-pip-version-check --no-cache-dir `
+            websockify==0.13.0 pycryptodome==4.8.0 websocket-client==1.8.0
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned Python dependencies.' }
+
+          $webRoot = Join-Path $env:RUNNER_TEMP 'noVNC'
+          git clone --depth 1 --branch v1.7.0 https://github.com/novnc/noVNC.git $webRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Could not clone noVNC v1.7.0.' }
+          $head = git -C $webRoot rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne '63107bd06d9e1f6136ff21aeda8cd62cbf0d433e') {
+            throw "noVNC tag did not resolve to the expected commit: $head. Update this pin only after verifying the v1.7.0 tag."
+          }
+          Write-Host "Prepared noVNC $head and websockify 0.13.0."
+
+      - name: Download and verify TightVNC 2.8.91 MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:RUNNER_TEMP 'tightvnc-2.8.91-gpl-setup-64bit.msi'
+          $url = 'https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi'
+          $expected = '1e62d0c6a61ea0cbe8427c1ed4a926e84c53b0da85bf97056bd2261a88ac8bf8'
+          Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "TightVNC MSI SHA-256 mismatch: $actual" }
+          Write-Host "Verified TightVNC 2.8.91 MSI SHA-256: $actual"
+
+      - name: Install and configure the TightVNC service
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/install_tightvnc.ps1"
+
+      - name: Capture configured registry and service state
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\configured'
+
+      - name: Verify direct RFB authentication
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = Join-Path $env:RUNNER_TEMP 'vnc-venv\Scripts\python.exe'
+          & $python "$env:GITHUB_WORKSPACE/.github/scripts/rfb_auth_check.py" `
+            --kind tcp --endpoint 127.0.0.1:5900
+          if ($LASTEXITCODE -ne 0) {
+            # Capture the first rejection immediately, including both registry
+            # hives, process/listener ownership, and the requested log files.
+            & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\on-first-rejection'
+            throw 'Direct RFB authentication verification failed. Inspect C:\vnc-diagnostics\on-first-rejection and the TightVNC service logs; do not disable authentication.'
+          }
+
+      - name: Start noVNC and websockify
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/start_websockify.ps1"
+
+      - name: Verify RFB authentication through websockify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = Join-Path $env:RUNNER_TEMP 'vnc-venv\Scripts\python.exe'
+          & $python "$env:GITHUB_WORKSPACE/.github/scripts/rfb_auth_check.py" `
+            --kind websocket --endpoint ws://127.0.0.1:6080/websockify
+          if ($LASTEXITCODE -ne 0) {
+            & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\on-websockify-rejection'
+            throw "Websockify authentication verification failed. Inspect $env:RUNNER_TEMP\vnc-workflow\websockify.err.log and C:\vnc-diagnostics\on-websockify-rejection."
+          }
+
+      - name: Record public test mode
+        if: always()
+        shell: pwsh
+        env:
+          ENABLE_QUICK_TUNNEL: ${{ inputs.enable_quick_tunnel }}
+        run: |
+          if ($env:ENABLE_QUICK_TUNNEL -ne 'true') {
+            $message = 'Quick Tunnel is disabled: public WSS and public-browser acceptance tests were not run. Direct TCP and local WebSocket results still apply.'
+            Write-Warning $message
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message -Encoding utf8
+            }
+          }
+
+      - name: Install FFmpeg and report VB-CABLE constraints
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/setup_audio.ps1"
+
+      # FFmpeg is installed by setup_audio.ps1 in every run.  VB-CABLE is opt-in
+      # because its community-reported silent switches and reboot flow are unverified.
+      - name: Optional VB-CABLE installation (unverified community switches)
+        if: inputs.install_vbcable
+        shell: pwsh
+        env:
+          VBCABLE_SILENT_ARGS: ${{ inputs.vbcable_silent_args }}
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/setup_audio.ps1" `
+            -InstallVbCable:$true -VbCableSilentArgs $env:VBCABLE_SILENT_ARGS
+
+      - name: Download and verify cloudflared
+        if: inputs.enable_quick_tunnel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:RUNNER_TEMP 'vnc-workflow\cloudflared.exe'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+          $url = 'https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe'
+          $expected = '6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264'
+          Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "cloudflared SHA-256 mismatch: $actual" }
+          & $path --version
+          if ($LASTEXITCODE -ne 0) { throw 'Downloaded cloudflared could not be executed.' }
+          Write-Host "Verified cloudflared 2026.12.2 SHA-256: $actual"
+
+      - name: Start Quick Tunnel and publish the noVNC URL
+        if: inputs.enable_quick_tunnel
+        id: tunnel
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/start_tunnel.ps1"
+
+      - name: Verify public WebSocket authentication through Quick Tunnel
+        if: inputs.enable_quick_tunnel && success()
+        shell: pwsh
+        env:
+          PUBLIC_WS_URL: ${{ steps.tunnel.outputs.public_ws_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:PUBLIC_WS_URL)) {
+            throw 'The Quick Tunnel step did not produce a public WebSocket URL.'
+          }
+          $python = Join-Path $env:RUNNER_TEMP 'vnc-venv\Scripts\python.exe'
+          & $python "$env:GITHUB_WORKSPACE/.github/scripts/rfb_auth_check.py" `
+            --kind websocket --endpoint $env:PUBLIC_WS_URL
+          if ($LASTEXITCODE -ne 0) {
+            & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\on-public-wss-rejection'
+            throw 'Public WSS authentication verification failed. Inspect cloudflared and websockify logs and C:\vnc-diagnostics\on-public-wss-rejection; do not disable VNC authentication.'
+          }
+
+      - name: Keep services alive for browser testing
+        if: inputs.enable_quick_tunnel && success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minutes = [int]$env:KEEP_ALIVE_MINUTES
+          Write-Host "Keeping TightVNC, websockify, and cloudflared alive for $minutes minutes. The Quick Tunnel ends when this job ends."
+          Start-Sleep -Seconds ($minutes * 60)
+
+      - name: Stop public access after browser testing
+        if: always()
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/cleanup.ps1" -StopOnly
+
+      - name: Capture final logs and registry state
+        if: always()
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/diagnostics.ps1" -OutputDirectory 'C:\vnc-diagnostics\final'
+
+      - name: Sanitize diagnostic copies for upload
+        id: sanitize
+        if: always()
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/.github/scripts/cleanup.ps1" -SanitizeOnly
+
+      - name: Upload sanitized diagnostics
+        if: always() && steps.sanitize.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnc-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: C:/vnc-diagnostics/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      # This phase runs only after the upload attempt.  It stops services and
+      # removes original proxy/tunnel logs and the quarantine from the runner.
+      - name: Clean up workflow-owned resources
+        if: always()
+        shell: pwsh
+        env:
+          REMOVE_DEEP_SPACE_PURGE: ${{ inputs.remove_deep_space_purge }}
+          DISABLE_MICROSOFT_TELEMETRY: ${{ inputs.disable_microsoft_telemetry }}
+        run: |
+          $removeDsp = ($env:REMOVE_DEEP_SPACE_PURGE -eq 'true')
+          $disableTelemetry = ($env:DISABLE_MICROSOFT_TELEMETRY -eq 'true')
+          # Cleanup warnings must not hide an earlier workflow failure.
+          & "$env:GITHUB_WORKSPACE/.github/scripts/cleanup.ps1" `
+            -CleanupOnly -RemoveDeepSpacePurge:$removeDsp -DisableMicrosoftTelemetry:$disableTelemetry
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Final cleanup returned exit code $LASTEXITCODE; inspect the warnings above."
+          }
